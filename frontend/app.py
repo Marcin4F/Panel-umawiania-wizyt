@@ -15,6 +15,21 @@ try:
 except Exception as e:
     st.error(f"Błąd połączenia z backendem: {e}")
 
+autor = st.text_input(
+    "Twoje imię i nazwisko (zapisywane w historii zmian)",
+    value=st.session_state.get("autor", ""),
+).strip()
+st.session_state["autor"] = autor
+if not autor:
+    st.info("Podaj imię i nazwisko, aby dodawać, edytować lub usuwać wizyty.")
+
+# Funkcja zrealizowana przez AI
+def opis_bledu(res):
+    detail = res.json().get("detail", "nieznany błąd")
+    if isinstance(detail, list):  # błąd walidacji np. zły format godziny
+        return detail[0]["msg"]
+    return detail
+
 try:
     response = requests.get(f"{BACKEND_URL}/doctors", timeout=5)
     if response.status_code == 200:
@@ -35,26 +50,27 @@ with st.expander("Dodaj nową wizytę"):
         wybor_lekarza = st.selectbox("Lekarz (imię i nazwisko)", options=doctors_data, format_func=lambda x: f"{x['imie']} {x['nazwisko']} ({x['specjalizacja']}) godziny pracy: {x['godzina_od']} - {x['godzina_do']}")
         godzina = st.text_input("Godzina (format HH:MM, np. 14:30)")
         dostepna = st.checkbox("Dostępna", value=True)
-        submitted = st.form_submit_button("Dodaj", disabled = not doctors_data)
+        submitted = st.form_submit_button("Dodaj", disabled=not doctors_data or not autor)
 
         if submitted:
             res = requests.post(
-                f"{BACKEND_URL}/appointments",
+                f"{BACKEND_URL}/appointments", params={"autor": autor}, 
                 json={"lekarz_id": wybor_lekarza['id'], "godzina": godzina, "dostepna": dostepna},
             )
             if res.status_code == 201:
                 st.success("Wizyta dodana pomyślnie!")
                 st.rerun()
             else:
-                st.error(f"Błąd walidacji: Niepoprawne dane wejściowe lub format godziny.")
+                st.error(f"Nie udało się dodać wizyty: {opis_bledu(res)}")
 
+data = []
 try:
     tylko_dostepne = st.checkbox("Pokaż tylko dostępne wizyty")
     response = requests.get(f"{BACKEND_URL}/appointments",params={"tylko_dostepne": tylko_dostepne}, timeout=5)
     if response.status_code == 200:
         data = response.json()
         if data:
-            col1, col2, col3, col4, col5, col6, col7 = st.columns([1, 3, 2, 2, 2, 2, 2])
+            col1, col2, col3, col4, col5, col6, col7, col8 = st.columns([1, 3, 2, 2, 2, 2, 2, 2])
             col1.write("ID")
             col2.write("Lekarz")
             col3.write("Godzina")
@@ -62,9 +78,10 @@ try:
             col5.write("Gabinet")
             col6.write("Dostępna")
             col7.write("Akcja")
+            col8.write("Historia")
 
             for item in data:
-                c1, c2, c3, c4, c5, c6, c7 = st.columns([1, 3, 2, 2, 2, 2, 2])
+                c1, c2, c3, c4, c5, c6, c7, c8 = st.columns([1, 3, 2, 2, 2, 2, 2, 2])
                 c1.write(str(item.get("id")))
                 c2.write(str(item.get("lekarz")))
                 c3.write(str(item.get("godzina")))
@@ -72,15 +89,19 @@ try:
                 c5.write(str(item.get("gabinet")))
                 c6.write(str(item.get("dostepna")))
 
-                if c7.button("Usuń", key=f"delete_{item.get('id')}"):
+                if c7.button("Usuń", key=f"delete_{item.get('id')}", disabled=not autor):
                     del_res = requests.delete(
-                        f"{BACKEND_URL}/appointments/{item.get('id')}"
+                        f"{BACKEND_URL}/appointments/{item.get('id')}", params={"autor": autor}
                     )
                     if del_res.status_code == 200:
                         st.success(f"Usunięto wizytę {item.get('id')}")
                         st.rerun()
                     else:
-                        st.error(f"Błąd usuwania: {del_res.text}")
+                        st.error(f"Błąd usuwania: {opis_bledu(del_res)}")
+                if c8.button("Historia", key=f"historia_{item.get('id')}"):
+                    st.session_state["historia_wizyta_id"] = item.get("id")
+                    st.switch_page("pages/historia.py")
+
         else:
             st.info("Brak zaplanowanych wizyt.")
     else:
@@ -88,7 +109,33 @@ try:
 except Exception as e:
     st.error(f"Błąd połączenia z backendem: {e}")
 
-col_search1, col_search2 = st.columns(2)
+with st.expander("Edytuj wizytę"):
+    if not data:
+        st.info("Brak wizyt do edycji.")
+    else:
+        wizyta = st.selectbox(
+            "Wizyta", options=data,
+            format_func=lambda w: f"#{w['id']} {w['lekarz']}, {w['godzina']}",
+        )
+        # osobny formularz dla każdej wizyty, żeby pola pokazywały jej aktualne dane
+        with st.form(f"edytuj_{wizyta['id']}"):
+            nowa_godzina = st.text_input("Godzina (HH:MM)", value=wizyta["godzina"])
+            nowa_dostepna = st.checkbox("Dostępna", value=wizyta["dostepna"])
+            zapisz = st.form_submit_button("Zapisz zmiany", disabled=not autor)
+
+        if zapisz:
+            res = requests.patch(
+                f"{BACKEND_URL}/appointments/{wizyta['id']}",
+                params={"autor": autor},
+                json={"godzina": nowa_godzina, "dostepna": nowa_dostepna},
+                timeout=5,
+            )
+            if res.status_code == 200:
+                st.rerun()
+            else:
+                st.error(f"Nie udało się zapisać zmian: {opis_bledu(res)}")
+
+col_search1, col_search2, col_search3 = st.columns(3)
 
 with col_search1:
     if st.button("Otwórz podstronę wizyt po ID"):
@@ -96,5 +143,8 @@ with col_search1:
 with col_search2:
     if st.button("Otwórz podstronę lekarzy"):
         st.switch_page("pages/lekarze.py")
+with col_search3:
+    if st.button("Otwórz historię wizyt"):
+        st.switch_page("pages/historia.py")
 
 #Wspomaganie AI podczas ustalania wyglądu np 'st.columns([1, 3, 2, 2, 2])' oraz powtarzajacth sie sekwencji kodu np kolumn.

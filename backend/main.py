@@ -6,8 +6,9 @@ import psycopg
 from psycopg.rows import dict_row
 from datetime import time
 from psycopg import errors
+from psycopg.types.json import Jsonb
 
-# Pomoc AI przy przejściu na postgreSQL
+# Pomoc AI przy przejściu na postgreSQL z redis
 DB_HOST = os.getenv("DB_HOST", "db")
 DB_PORT = int(os.getenv("DB_PORT", 5432))
 DB_NAME = os.getenv("DB_NAME", "wizyty")
@@ -57,6 +58,32 @@ WIZYTA_SELECT = """
     JOIN lekarze l ON l.id = w.lekarz_id
 """
 
+def zapisz_historie(conn, wizyta_id: int, operacja: str, autor: str, przed=None, po=None):
+    # wpis w tej samej transakcji co zmiana wizyty
+    conn.execute(
+        "INSERT INTO historia_wizyt (wizyta_id, operacja, autor, dane_przed, dane_po) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (wizyta_id, operacja, autor, Jsonb(przed) if przed else None, Jsonb(po) if po else None),
+    )
+
+
+def sprawdz_lekarza(conn, lekarz_id: int, godzina: str):
+    # lekarz musi istnieć, być aktywny, a godzina mieścić się w godzinach pracy
+    lekarz = conn.execute(
+        "SELECT godzina_od, godzina_do, aktywny FROM lekarze WHERE id = %s",
+        (lekarz_id,),
+    ).fetchone()
+    if lekarz is None or not lekarz["aktywny"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Lekarz o ID {lekarz_id} nie istnieje.",
+        )
+    if not (lekarz["godzina_od"] <= time.fromisoformat(godzina) < lekarz["godzina_do"]):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Lekarz przyjmuje w godzinach "
+                   f"{lekarz['godzina_od']:%H:%M}-{lekarz['godzina_do']:%H:%M}.",
+        )
 
 @app.get("/health", status_code=status.HTTP_200_OK)
 def health_check():
@@ -96,54 +123,37 @@ def get_appointment(appointment_id: int):
 
 
 # Pomoc AI w przerobieniu POSTa po zmianie działania bazy
-# TODO: tymczasowo przestaje działać dokoki nie zostaną wprowadzone zmiany na frontendzie
 @app.post("/appointments", status_code=status.HTTP_201_CREATED)
-def create_appointment(payload: AppointmentCreate):
+def create_appointment(payload: AppointmentCreate, autor: str = Query(..., min_length=1, max_length=80)):
     with polacz() as conn:
-        lekarz = conn.execute(
-            "SELECT godzina_od, godzina_do, aktywny FROM lekarze WHERE id = %s",
-            (payload.lekarz_id,),
-        ).fetchone()
-
-        if lekarz is None or not lekarz["aktywny"]:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Lekarz o ID {payload.lekarz_id} nie istnieje.",
-            )
-
-        # wizyta musi zaczynać się w godzinach pracy lekarza (od <= godzina < do)
-        if not (lekarz["godzina_od"] <= time.fromisoformat(payload.godzina) < lekarz["godzina_do"]):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"Lekarz przyjmuje w godzinach "
-                       f"{lekarz['godzina_od']:%H:%M}-{lekarz['godzina_do']:%H:%M}.",
-            )
-
+        sprawdz_lekarza(conn, payload.lekarz_id, payload.godzina)
         try:
             nowa = conn.execute(
-                "INSERT INTO wizyty (lekarz_id, godzina, dostepna) VALUES (%s, %s, %s) RETURNING id",
+                "INSERT INTO wizyty (lekarz_id, godzina, dostepna) VALUES (%s, %s, %s) RETURNING *",
                 (payload.lekarz_id, payload.godzina, payload.dostepna),
             ).fetchone()
         except errors.UniqueViolation:
-            # naruszenie UNIQUE (lekarz_id, godzina) z init.sql
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Lekarz ma już wizytę o godzinie {payload.godzina}.",
             )
+        zapisz_historie(conn, nowa["id"], "DODANIE", autor, po=nowa)
         return conn.execute(WIZYTA_SELECT + " WHERE w.id = %s", (nowa["id"],)).fetchone()
 
 
 @app.delete("/appointments/{appointment_id}", status_code=status.HTTP_200_OK)
-def delete_appointment(appointment_id: int):
+def delete_appointment(appointment_id: int, autor: str = Query(..., min_length=1, max_length=80)):
     with polacz() as conn:
-        kursor = conn.execute("DELETE FROM wizyty WHERE id = %s", (appointment_id,))
-
-    # rowcount mówi, ile wierszy usunięto - 0 oznacza, że takiej wizyty nie było
-    if kursor.rowcount == 0:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Wizyta o ID {appointment_id} nie istnieje.",
-        )
+        usunieta = conn.execute(
+            "DELETE FROM wizyty WHERE id = %s RETURNING *",
+            (appointment_id,),
+        ).fetchone()
+        if usunieta is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Wizyta o ID {appointment_id} nie istnieje.",
+            )
+        zapisz_historie(conn, appointment_id, "USUNIECIE", autor, przed=usunieta)
     return {"message": f"Wizyta o ID {appointment_id} została usunięta."}
 
 
@@ -185,5 +195,70 @@ def get_doctor(doctor_id: int):
             detail=f"Lekarz o ID {doctor_id} nie istnieje.",
         )
     return lekarz
+
+
+# Przygotowane przy pomocy AI
+@app.patch("/appointments/{appointment_id}")
+def update_appointment(appointment_id: int, payload: AppointmentUpdate,
+                       autor: str = Query(..., min_length=1, max_length=80)):
+    if payload.lekarz_id is None and payload.godzina is None and payload.dostepna is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Nie podano żadnych pól do zmiany.",
+        )
+
+    with polacz() as conn:
+        przed = conn.execute("SELECT * FROM wizyty WHERE id = %s", (appointment_id,)).fetchone()
+        if przed is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Wizyta o ID {appointment_id} nie istnieje.",
+            )
+
+        # pola, których nie wysłano, zostają takie jak były
+        lekarz_id = payload.lekarz_id if payload.lekarz_id is not None else przed["lekarz_id"]
+        godzina = payload.godzina if payload.godzina is not None else przed["godzina"]
+        dostepna = payload.dostepna if payload.dostepna is not None else przed["dostepna"]
+
+        sprawdz_lekarza(conn, lekarz_id, godzina)
+
+        try:
+            po = conn.execute(
+                "UPDATE wizyty SET lekarz_id = %s, godzina = %s, dostepna = %s WHERE id = %s RETURNING *",
+                (lekarz_id, godzina, dostepna, appointment_id),
+            ).fetchone()
+        except errors.UniqueViolation:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Lekarz ma już wizytę o godzinie {godzina}.",
+            )
+
+        zapisz_historie(conn, appointment_id, "ZMIANA", autor, przed=przed, po=po)
+        return conn.execute(WIZYTA_SELECT + " WHERE w.id = %s", (appointment_id,)).fetchone()
+
+
+# Przygotowane przy pomocy AI
+@app.get("/appointments/{appointment_id}/history")
+def get_appointment_history(appointment_id: int):
+    with polacz() as conn:
+        wpisy = conn.execute(
+            """
+            SELECT id, wizyta_id, operacja, autor,
+                   to_char(czas AT TIME ZONE 'Europe/Warsaw', 'YYYY-MM-DD HH24:MI:SS') AS czas,
+                   dane_przed, dane_po
+            FROM historia_wizyt
+            WHERE wizyta_id = %s
+            ORDER BY id
+            """,
+            (appointment_id,),
+        ).fetchall()
+
+    # wizyta której nigdy nie było
+    if not wpisy:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Brak historii dla wizyty o ID {appointment_id}.",
+        )
+    return wpisy
 
 #Pomoc AI przy napisaniu walidacji danych.

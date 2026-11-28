@@ -13,24 +13,30 @@ Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja
 
 1. **Warstwa prezentacji (Frontend)**
    * Technologia: `Python` + `Streamlit`
-   * Działanie: Komunikuje się wyłącznie z API backendu (biblioteka `requests`, dane w formacie JSON). Składa się z trzech ekranów (aplikacja wielostronicowa Streamlit, przełączanie przyciskami lub z menu bocznego):
-     * **Panel umawiania wizyt** ([frontend/app.py](frontend/app.py)) - tabela wizyt (ID, lekarz, godzina, specjalizacja, gabinet, dostępność) z przyciskiem „Usuń” przy każdej wizycie, filtr „Pokaż tylko dostępne wizyty” (`GET /appointments?tylko_dostepne=true`) oraz formularz dodawania wizyty, w którym lekarza wybiera się z listy pobranej z `GET /doctors` (wysyłane jest `lekarz_id`).
+   * Działanie: Komunikuje się wyłącznie z API backendu (biblioteka `requests`, dane w formacie JSON). Składa się z czterech ekranów (aplikacja wielostronicowa Streamlit, przełączanie przyciskami lub z menu bocznego):
+     * **Panel umawiania wizyt** ([frontend/app.py](frontend/app.py)):
+       * pole „Twoje imię i nazwisko” - wpisana wartość jest wysyłana jako `autor` przy każdej zmianie i trafia do historii; dopóki pole jest puste, przyciski dodawania, edycji i usuwania są nieaktywne,
+       * formularz dodawania wizyty, w którym lekarza wybiera się z listy pobranej z `GET /doctors` (wysyłane jest `lekarz_id`),
+       * filtr „Pokaż tylko dostępne wizyty” (`GET /appointments?tylko_dostepne=true`),
+       * tabela wizyt (ID, lekarz, godzina, specjalizacja, gabinet, dostępność) z przyciskami „Usuń” (`DELETE /appointments/{id}`) i „Historia” (przejście do ekranu historii tej wizyty) przy każdej wizycie,
+       * formularz edycji godziny i dostępności wybranej wizyty (`PATCH /appointments/{id}`).
      * **Znajdź wizytę po ID** ([frontend/pages/wizyta.py](frontend/pages/wizyta.py)) - wyszukanie pojedynczej wizyty (`GET /appointments/{id}`).
      * **Szczegóły lekarza** ([frontend/pages/lekarze.py](frontend/pages/lekarze.py)) - wybór lekarza z listy i wyświetlenie jego danych: godzin pracy, gabinetu i statusu (`GET /doctors/{id}`).
+     * **Historia zmian wizyty** ([frontend/pages/historia.py](frontend/pages/historia.py)) - tabela wpisów historii wybranej wizyty: kiedy, jaka operacja, kto oraz stan wizyty przed i po zmianie (`GET /appointments/{id}/history`). Działa także dla wizyt już usuniętych.
    * Każdy ekran sprawdza na starcie połączenie z backendem (`GET /health`).
    * Kontener budowany z własnego [frontend/Dockerfile](frontend/Dockerfile) (obraz `python:3.13-alpine`, kod kopiowany do obrazu).
    * Dostępny lokalnie pod adresem: `http://localhost:8501`
 
 2. **Warstwa logiki biznesowej (Backend)**
    * Technologia: `Python` + `FastAPI` + `Uvicorn` + `psycopg`
-   * Działanie: Wystawia REST API (opisane niżej), waliduje dane wejściowe i wykonuje zapytania SQL do bazy.
+   * Działanie: Wystawia REST API (opisane niżej), waliduje dane wejściowe i wykonuje zapytania SQL do bazy. Każde dodanie, zmiana i usunięcie wizyty zapisuje wpis w historii zmian w tej samej transakcji co sama operacja (opis w sekcji [Historia zmian](#historia-zmian)).
    * Kontener budowany z własnego [backend/Dockerfile](backend/Dockerfile).
    * Dostępny lokalnie pod adresem: `http://localhost:8000` (interaktywna dokumentacja API: `http://localhost:8000/docs`)
 
 3. **Warstwa danych (Baza danych)**
    * Technologia: `PostgreSQL 17` (oficjalny obraz `postgres:17-alpine` z Docker Hub)
-   * Działanie: Relacyjna baza danych z dwiema powiązanymi tabelami: `lekarze` i `wizyty` (opis w sekcji [Model danych](#model-danych)).
-   * Skrypt inicjalizujący [db/init.sql](db/init.sql) przy pierwszym uruchomieniu tworzy schemat i wstawia dane startowe (5 lekarzy, 11 wizyt).
+   * Działanie: Relacyjna baza danych z tabelami `lekarze`, `wizyty` i `historia_wizyt` (opis w sekcji [Model danych](#model-danych)).
+   * Skrypt inicjalizujący [db/init.sql](db/init.sql) przy pierwszym uruchomieniu tworzy schemat i wstawia dane startowe (5 lekarzy, 11 wizyt i 11 wpisów historii).
    * Dane są zapisywane w nazwanym wolumenie `pgdata`, więc przetrwają restart kontenerów.
    * Baza nie ma opublikowanego portu - nie da się z nią połączyć z komputera hosta. Backend łączy się z nią przez wewnętrzną sieć `siec_bazy` pod nazwą hosta `db`.
 
@@ -58,6 +64,7 @@ Przydatne polecenia:
 docker compose logs -f backend                                  # podgląd logów backendu
 docker compose exec db psql -U wizyty -d wizyty                 # konsola SQL bazy
 docker compose exec db psql -U wizyty -d wizyty -c "SELECT * FROM lekarze;"   # podgląd lekarzy
+docker compose exec db psql -U wizyty -d wizyty -c "SELECT * FROM historia_wizyt;"   # podgląd historii zmian
 docker compose down                                             # zatrzymanie kontenerów (dane zostają)
 docker compose down -v                                          # zatrzymanie i usunięcie danych z bazy
 ```
@@ -82,11 +89,12 @@ Wszystkie ustawienia są przekazywane przez zmienne środowiskowe zdefiniowane w
 
 ## Model danych
 
-Schemat i dane startowe są zdefiniowane w [db/init.sql](db/init.sql). Tabele są połączone relacją jeden do wielu: jeden lekarz może mieć wiele wizyt, każda wizyta należy do dokładnie jednego lekarza.
+Schemat i dane startowe są zdefiniowane w [db/init.sql](db/init.sql). Tabele `lekarze` i `wizyty` są połączone relacją jeden do wielu: jeden lekarz może mieć wiele wizyt, każda wizyta należy do dokładnie jednego lekarza. Tabela `historia_wizyt` przechowuje wpisy historii zmian; jedna wizyta ma wiele wpisów, powiązanych przez kolumnę `wizyta_id`.
 
 ```
-lekarze (1) ────< (N) wizyty
+lekarze (1) ────< (N) wizyty (1) ─ ─ ─< (N) historia_wizyt
    id  ◄──────────── lekarz_id
+                        id  ◄ ─ ─ ─ ─ ─ ─ ─ ─ wizyta_id   (bez klucza obcego, patrz niżej)
 ```
 
 ### Tabela `lekarze`
@@ -119,6 +127,25 @@ Ograniczenia:
 * `UNIQUE (lekarz_id, godzina)` - lekarz nie może mieć dwóch wizyt o tej samej godzinie,
 * `CHECK` z wyrażeniem regularnym na kolumnie `godzina` - format `HH:MM` jest sprawdzany także po stronie bazy, nie tylko w backendzie.
 
+### Tabela `historia_wizyt`
+
+| Kolumna | Typ | Opis |
+|---|---|---|
+| `id` | `SERIAL PRIMARY KEY` | identyfikator wpisu; rośnie w kolejności zapisu |
+| `wizyta_id` | `INTEGER NOT NULL` | `id` wizyty, której dotyczy wpis (indeks `historia_wizyt_wizyta_idx`) |
+| `operacja` | `VARCHAR(10) NOT NULL` | `DODANIE`, `ZMIANA` albo `USUNIECIE` |
+| `autor` | `VARCHAR(80) NOT NULL` | kto wykonał operację (parametr `autor` z żądania) |
+| `czas` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | kiedy wykonano operację; ustawia baza, nie klient |
+| `dane_przed` | `JSONB` | stan wizyty przed operacją (`NULL` przy dodaniu) |
+| `dane_po` | `JSONB` | stan wizyty po operacji (`NULL` przy usunięciu) |
+
+Ograniczenia:
+
+* `CHECK` na kolumnie `operacja` - dozwolone są tylko trzy wartości wymienione wyżej,
+* `CHECK` na parze `dane_przed` / `dane_po` - dodanie ma tylko stan „po”, usunięcie tylko stan „przed”, a zmiana oba.
+
+**Dlaczego bez klucza obcego do `wizyty(id)`:** usunięcie wizyty naprawdę kasuje jej wiersz, a historia musi to przetrwać. `ON DELETE RESTRICT` zablokowałby usuwanie wizyt, `ON DELETE CASCADE` skasowałby ich historię, a `ON DELETE SET NULL` zgubiłby informację, której wizyty dotyczył wpis. Dlatego powiązanie z zasobem jest realizowane przez kolumnę `wizyta_id` z indeksem.
+
 ### Dane startowe
 
 | id | Lekarz | Specjalizacja | Godziny pracy | Gabinet |
@@ -129,7 +156,17 @@ Ograniczenia:
 | 4 | Katarzyna Wójcik | Pediatra | 07:30-13:30 | 102 |
 | 5 | Tomasz Kamiński | Okulista | 09:00-15:00 | 210 |
 
-Do tego 11 wizyt (po 2-3 na lekarza), wszystkie w godzinach pracy danego lekarza, część oznaczona jako zajęta.
+Do tego 11 wizyt (po 2-3 na lekarza), wszystkie w godzinach pracy danego lekarza, część oznaczona jako zajęta. Każda z nich ma w historii wpis `DODANIE` z autorem `system (dane startowe)`, więc historia każdej wizyty zaczyna się od informacji, kto ją dodał.
+
+## Historia zmian
+
+Wymaganie klienta: *„Klient chce wiedzieć kto i kiedy zmienił, dodał lub usunął każdy rekord”*. Historia jest prowadzona dla wizyt, bo tylko je można zmieniać przez API.
+
+* **Kto** - aplikacja nie ma logowania, więc każde żądanie zmieniające dane (`POST`, `PATCH`, `DELETE` na `/appointments`) musi zawierać parametr `autor` w adresie URL, np. `?autor=Jan%20Kowalski`. Bez niego backend zwraca `422`. Parametr w URL zamiast nagłówka HTTP pozwala używać polskich znaków, a w odróżnieniu od treści żądania działa też przy `DELETE`. Na frontendzie autora wpisuje się w polu na górze panelu.
+* **Kiedy** - czas ustawia baza (`DEFAULT now()`), więc klient nie może go podać ani podrobić. API zwraca go w strefie `Europe/Warsaw`.
+* **Co** - wpis zawiera rodzaj operacji oraz pełny stan wizyty przed i po niej (kolumny `JSONB`).
+* **Spójność** - operacja na wizycie i zapis do historii wykonują się w jednej transakcji. Jeśli operacja się nie powiedzie (np. `404`, `409`), nie zostaje też żaden wpis w historii.
+* **Usunięte wizyty** - historia zostaje po usunięciu wizyty, więc `GET /appointments/{id}/history` działa także dla nich.
 
 ## API backendu
 
@@ -161,6 +198,8 @@ Backend łączy tabele `wizyty` i `lekarze` (`JOIN`), więc w odpowiedzi oprócz
 | `godzina` | tekst | tak | format `HH:MM`, zakres `00:00`-`23:59`; musi mieścić się w godzinach pracy lekarza (`godzina_od` ≤ godzina < `godzina_do`) i nie może być zajęta u tego lekarza |
 | `dostepna` | wartość logiczna | nie (domyślnie `true`) | `true` / `false` |
 
+Przy edycji (`PATCH`) wszystkie pola są opcjonalne, ale trzeba podać co najmniej jedno z `lekarz_id`, `godzina`, `dostepna`. Pola, których nie podano, zostają bez zmian. Walidacja jest taka sama jak przy tworzeniu; lekarz wizyty jest sprawdzany przy każdej edycji, także gdy zmienia się tylko `dostepna`.
+
 ### Obiekt lekarza
 
 ```json
@@ -176,7 +215,33 @@ Backend łączy tabele `wizyty` i `lekarze` (`JOIN`), więc w odpowiedzi oprócz
 }
 ```
 
+### Obiekt wpisu historii
+
+```json
+{
+  "id": 12,
+  "wizyta_id": 1,
+  "operacja": "ZMIANA",
+  "autor": "Jan Kowalski",
+  "czas": "2026-11-28 19:16:38",
+  "dane_przed": { "id": 1, "lekarz_id": 1, "godzina": "08:00", "dostepna": false },
+  "dane_po": { "id": 1, "lekarz_id": 1, "godzina": "10:00", "dostepna": false }
+}
+```
+
+| Pole | Typ | Opis |
+|---|---|---|
+| `id` | liczba całkowita | identyfikator wpisu |
+| `wizyta_id` | liczba całkowita | wizyta, której dotyczy wpis |
+| `operacja` | tekst | `DODANIE`, `ZMIANA` albo `USUNIECIE` |
+| `autor` | tekst | kto wykonał operację |
+| `czas` | tekst | data i godzina operacji (`RRRR-MM-DD GG:MM:SS`, czas polski) |
+| `dane_przed` | obiekt lub `null` | stan wizyty przed operacją; `null` przy `DODANIE` |
+| `dane_po` | obiekt lub `null` | stan wizyty po operacji; `null` przy `USUNIECIE` |
+
 ### Lista endpointów
+
+Endpointy oznaczone **(autor)** wymagają parametru `?autor=...` (1-80 znaków), który jest zapisywany w historii zmian.
 
 | Metoda | Ścieżka | Opis | Kody odpowiedzi |
 |---|---|---|---|
@@ -184,8 +249,10 @@ Backend łączy tabele `wizyty` i `lekarze` (`JOIN`), więc w odpowiedzi oprócz
 | `GET` | `/appointments` | lista wszystkich wizyt, posortowana po `id` | `200` |
 | `GET` | `/appointments?tylko_dostepne=true` | lista tylko wolnych terminów | `200` |
 | `GET` | `/appointments/{id}` | pojedyncza wizyta | `200`, `404`, `422` |
-| `POST` | `/appointments` | dodanie nowej wizyty | `201`, `404`, `409`, `422` |
-| `DELETE` | `/appointments/{id}` | usunięcie wizyty | `200`, `404`, `422` |
+| `POST` | `/appointments?autor=...` | dodanie nowej wizyty **(autor)** | `201`, `404`, `409`, `422` |
+| `PATCH` | `/appointments/{id}?autor=...` | zmiana wybranych pól wizyty **(autor)** | `200`, `404`, `409`, `422` |
+| `DELETE` | `/appointments/{id}?autor=...` | usunięcie wizyty **(autor)** | `200`, `404`, `422` |
+| `GET` | `/appointments/{id}/history` | historia zmian wizyty (także usuniętej), w kolejności zapisu | `200`, `404`, `422` |
 | `GET` | `/doctors` | lista aktywnych lekarzy, posortowana po nazwisku i imieniu | `200` |
 | `GET` | `/doctors?tylko_aktywni=false` | lista wszystkich lekarzy, także nieaktywnych | `200` |
 | `GET` | `/doctors/{id}` | pojedynczy lekarz | `200`, `404`, `422` |
@@ -219,7 +286,7 @@ Gdy baza jest niedostępna → `503 Service Unavailable`:
 { "id": 1, "lekarz_id": 1, "lekarz": "Jan Kowalski", "specjalizacja": "Internista", "gabinet": "101", "godzina": "08:00", "dostepna": false }
 ```
 
-**`POST /appointments`**
+**`POST /appointments?autor=Jan%20Kowalski`**
 
 Treść żądania:
 
@@ -233,10 +300,44 @@ Odpowiedź → `201 Created` (zapisana wizyta razem z nadanym `id` i danymi leka
 { "id": 12, "lekarz_id": 2, "lekarz": "Anna Nowak", "specjalizacja": "Dermatolog", "gabinet": "204", "godzina": "12:00", "dostepna": true }
 ```
 
-**`DELETE /appointments/1`** → `200 OK`
+W historii pojawia się wpis `DODANIE` z autorem `Jan Kowalski`.
+
+**`PATCH /appointments/1?autor=Jan%20Kowalski`**
+
+Treść żądania (tylko pola, które mają się zmienić):
+
+```json
+{ "godzina": "10:00" }
+```
+
+Odpowiedź → `200 OK` (wizyta po zmianie):
+
+```json
+{ "id": 1, "lekarz_id": 1, "lekarz": "Jan Kowalski", "specjalizacja": "Internista", "gabinet": "101", "godzina": "10:00", "dostepna": false }
+```
+
+W historii pojawia się wpis `ZMIANA` ze stanem przed (`08:00`) i po (`10:00`).
+
+**`DELETE /appointments/1?autor=Jan%20Kowalski`** → `200 OK`
 
 ```json
 { "message": "Wizyta o ID 1 została usunięta." }
+```
+
+W historii pojawia się wpis `USUNIECIE` ze stanem wizyty sprzed usunięcia.
+
+**`GET /appointments/1/history`** → `200 OK` (po wykonaniu powyższych `PATCH` i `DELETE`)
+
+```json
+[
+  { "id": 1, "wizyta_id": 1, "operacja": "DODANIE", "autor": "system (dane startowe)", "czas": "2026-11-28 19:15:04",
+    "dane_przed": null, "dane_po": { "id": 1, "lekarz_id": 1, "godzina": "08:00", "dostepna": false } },
+  { "id": 12, "wizyta_id": 1, "operacja": "ZMIANA", "autor": "Jan Kowalski", "czas": "2026-11-28 19:16:38",
+    "dane_przed": { "id": 1, "lekarz_id": 1, "godzina": "08:00", "dostepna": false },
+    "dane_po": { "id": 1, "lekarz_id": 1, "godzina": "10:00", "dostepna": false } },
+  { "id": 13, "wizyta_id": 1, "operacja": "USUNIECIE", "autor": "Jan Kowalski", "czas": "2026-11-28 19:20:51",
+    "dane_przed": { "id": 1, "lekarz_id": 1, "godzina": "10:00", "dostepna": false }, "dane_po": null }
+]
 ```
 
 **`GET /doctors`** → `200 OK`
@@ -256,7 +357,7 @@ Odpowiedź → `201 Created` (zapisana wizyta razem z nadanym `id` i danymi leka
 
 ### Obsługa błędów
 
-**`404 Not Found`** - wizyta lub lekarz o podanym `id` nie istnieje (`GET`/`DELETE /appointments/{id}`, `GET /doctors/{id}`), albo w `POST /appointments` podano `lekarz_id` nieistniejącego lub nieaktywnego lekarza:
+**`404 Not Found`** - wizyta lub lekarz o podanym `id` nie istnieje (`GET`/`PATCH`/`DELETE /appointments/{id}`, `GET /doctors/{id}`), w `POST` lub `PATCH /appointments` podano `lekarz_id` nieistniejącego lub nieaktywnego lekarza (albo edytowana wizyta należy do nieaktywnego lekarza), albo wizyta o podanym `id` nigdy nie istniała (`GET /appointments/{id}/history`):
 
 ```json
 { "detail": "Wizyta o ID 999 nie istnieje." }
@@ -266,7 +367,11 @@ Odpowiedź → `201 Created` (zapisana wizyta razem z nadanym `id` i danymi leka
 { "detail": "Lekarz o ID 99 nie istnieje." }
 ```
 
-**`409 Conflict`** - lekarz ma już wizytę o tej godzinie (naruszenie `UNIQUE (lekarz_id, godzina)` w bazie):
+```json
+{ "detail": "Brak historii dla wizyty o ID 999." }
+```
+
+**`409 Conflict`** - lekarz ma już wizytę o tej godzinie, przy dodawaniu lub edycji (naruszenie `UNIQUE (lekarz_id, godzina)` w bazie):
 
 ```json
 { "detail": "Lekarz ma już wizytę o godzinie 08:00." }
@@ -274,7 +379,7 @@ Odpowiedź → `201 Created` (zapisana wizyta razem z nadanym `id` i danymi leka
 
 **`422 Unprocessable Entity`** - niepoprawne dane wejściowe. Są dwa rodzaje takich odpowiedzi.
 
-1. Błąd walidacji modelu: brak wymaganego pola, `lekarz_id` niebędące dodatnią liczbą, zły format godziny, treść żądania niebędąca JSON-em albo `id` w ścieżce niebędące liczbą. Odpowiedź wskazuje, które pole jest błędne, np. dla `"godzina": "25:99"`:
+1. Błąd walidacji modelu: brak wymaganego pola, brak parametru `autor` (lub pusty albo dłuższy niż 80 znaków), `lekarz_id` niebędące dodatnią liczbą, zły format godziny, treść żądania niebędąca JSON-em albo `id` w ścieżce niebędące liczbą. Odpowiedź wskazuje, które pole jest błędne, np. dla `"godzina": "25:99"`:
 
 ```json
 {
@@ -289,11 +394,28 @@ Odpowiedź → `201 Created` (zapisana wizyta razem z nadanym `id` i danymi leka
 }
 ```
 
-2. Godzina poza godzinami pracy lekarza, np. `{ "lekarz_id": 2, "godzina": "09:00" }`:
+2. Błąd logiki z tekstowym komunikatem: godzina poza godzinami pracy lekarza, np. `{ "lekarz_id": 2, "godzina": "09:00" }`:
 
 ```json
 { "detail": "Lekarz przyjmuje w godzinach 10:00-16:00." }
 ```
 
----
-*Uwaga: Ten plik został wygenerowany przez AI. W kodzie źródłowym projektu dodano odpowiednie komentarze w miejscach, gdzie wsparto się asystentem AI.*
+albo `PATCH` bez żadnego pola do zmiany (`{}`):
+
+```json
+{ "detail": "Nie podano żadnych pól do zmiany." }
+```
+
+## Wykorzystanie AI
+
+Projekt powstawał z pomocą asystenta AI. W kodzie każde takie miejsce jest oznaczone komentarzem (np. `# Pomoc AI ...`, `# przygotowane przy wsparciu AI`).
+
+| Część projektu | Do czego użyto AI |
+|---|---|
+| Struktura projektu | zaplanowanie układu plików i trzech kontenerów |
+| [docker-compose.yml](docker-compose.yml), [backend/Dockerfile](backend/Dockerfile), [frontend/Dockerfile](frontend/Dockerfile) | przygotowanie konfiguracji kontenerów, sieci i healthchecków |
+| [db/init.sql](db/init.sql) | schemat bazy (w tym tabela `historia_wizyt`) i dane startowe |
+| [backend/main.py](backend/main.py) | przejście z Redisa na PostgreSQL, tabela lekarzy i `JOIN`, walidacja danych, `POST` po zmianie bazy, endpoint `PATCH` i historia zmian |
+| [frontend/app.py](frontend/app.py) | układ tabeli (`st.columns`), funkcja wyświetlająca błędy z backendu |
+| [frontend/pages/historia.py](frontend/pages/historia.py) | ekran historii zmian |
+| README | ten plik został wygenerowany przez AI |

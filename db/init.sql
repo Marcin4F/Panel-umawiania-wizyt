@@ -14,13 +14,31 @@ CREATE TABLE IF NOT EXISTS lekarze (
 );
 
 CREATE TABLE IF NOT EXISTS wizyty (
-    id        SERIAL        PRIMARY KEY,
-    lekarz_id INTEGER       NOT NULL REFERENCES lekarze(id) ON DELETE RESTRICT,
-    godzina   VARCHAR(5)    NOT NULL,
-    dostepna  BOOLEAN       NOT NULL DEFAULT TRUE
-    CONSTRAINT wizyty_godzina_format_chk CHECK (godzina ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'),
-    CONSTRAINT wizyty_lekarz_godzina_uq UNIQUE (lekarz_id, godzina)
+    id          SERIAL        PRIMARY KEY,
+    lekarz_id   INTEGER       NOT NULL REFERENCES lekarze(id) ON DELETE RESTRICT,
+    godzina     VARCHAR(5)    NOT NULL,
+    dostepna    BOOLEAN       NOT NULL DEFAULT TRUE,
+    CONSTRAINT  wizyty_godzina_format_chk CHECK (godzina ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'),
+    CONSTRAINT  wizyty_lekarz_godzina_uq UNIQUE (lekarz_id, godzina)
 );
+
+CREATE TABLE IF NOT EXISTS historia_wizyt (
+    id          SERIAL          PRIMARY KEY,
+    wizyta_id   INTEGER         NOT NULL,
+    operacja    VARCHAR(10)     NOT NULL,
+    autor       VARCHAR(80)     NOT NULL,
+    czas        TIMESTAMPTZ     NOT NULL DEFAULT now(),
+    dane_przed  JSONB,
+    dane_po     JSONB,
+    CONSTRAINT historia_operacja_chk CHECK (operacja IN ('DODANIE', 'ZMIANA', 'USUNIECIE')),
+    CONSTRAINT historia_dane_chk CHECK (
+        (operacja = 'DODANIE'   AND dane_przed IS NULL     AND dane_po IS NOT NULL) OR
+        (operacja = 'ZMIANA'    AND dane_przed IS NOT NULL AND dane_po IS NOT NULL) OR
+        (operacja = 'USUNIECIE' AND dane_przed IS NOT NULL AND dane_po IS NULL)
+    )
+);
+
+CREATE INDEX IF NOT EXISTS historia_wizyt_wizyta_idx ON historia_wizyt (wizyta_id);
 
 -- ============ DANE STARTOWE ============
 INSERT INTO lekarze (imie, nazwisko, specjalizacja, godzina_od, godzina_do, gabinet) VALUES
@@ -42,3 +60,6 @@ INSERT INTO wizyty (lekarz_id, godzina, dostepna) VALUES
     (4, '12:00', TRUE),
     (5, '09:00', FALSE),
     (5, '14:30', TRUE);
+
+INSERT INTO historia_wizyt (wizyta_id, operacja, autor, dane_po)
+SELECT id, 'DODANIE', 'system (dane startowe)', to_jsonb(w) FROM wizyty w;
