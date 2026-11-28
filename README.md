@@ -30,7 +30,8 @@ Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja
 2. **Warstwa logiki biznesowej (Backend)**
    * Technologia: `Python` + `FastAPI` + `Uvicorn` + `psycopg`
    * Działanie: Wystawia REST API (opisane niżej), waliduje dane wejściowe i wykonuje zapytania SQL do bazy. Każde dodanie, zmiana i usunięcie wizyty zapisuje wpis w historii zmian w tej samej transakcji co sama operacja (opis w sekcji [Historia zmian](#historia-zmian)).
-   * Kontener budowany z własnego [backend/Dockerfile](backend/Dockerfile).
+   * Kontener budowany z własnego [backend/Dockerfile](backend/Dockerfile). Do kontenera montowany jest też katalog `db/` (tylko do odczytu), z którego testy wczytują schemat bazy.
+   * Testy automatyczne endpointów: [backend/tests/](backend/tests/) (opis w sekcji [Testy](#testy)).
    * Dostępny lokalnie pod adresem: `http://localhost:8000` (interaktywna dokumentacja API: `http://localhost:8000/docs`)
 
 3. **Warstwa danych (Baza danych)**
@@ -70,6 +71,48 @@ docker compose down -v                                          # zatrzymanie i 
 ```
 
 Skrypt `db/init.sql` wykonuje się tylko wtedy, gdy wolumen z danymi jest pusty. Po zmianie schematu lub danych startowych należy zresetować bazę poleceniem `docker compose down -v`.
+
+## Testy
+
+Testy automatyczne endpointów backendu (`pytest`) uruchamia jedno polecenie w głównym folderze projektu:
+
+```bash
+docker compose run --rm --build backend pytest
+```
+
+Polecenie buduje obraz backendu (instaluje `pytest` i `httpx2` z [backend/requirements.txt](backend/requirements.txt)), w razie potrzeby uruchamia bazę danych, wykonuje testy w osobnym, tymczasowym kontenerze i usuwa go po zakończeniu. Działa zarówno przy uruchomionej aplikacji, jak i bez niej. Oczekiwany wynik to `48 passed`.
+
+Jak to działa:
+
+* Testy nie zmieniają danych aplikacji. Na początku tworzona jest osobna baza `wizyty_test` (na tym samym serwerze PostgreSQL) ze schematem z [db/init.sql](db/init.sql), a po zakończeniu testów jest usuwana.
+* Przed każdym testem dane startowe są przywracane (`TRUNCATE ... RESTART IDENTITY` i ponowne wczytanie `init.sql`), więc każdy test zaczyna od tych samych 5 lekarzy i 11 wizyt, a testy nie zależą od siebie nawzajem.
+* Endpointy są wywoływane przez `TestClient` z FastAPI, bez uruchamiania serwera HTTP, ale na prawdziwej bazie.
+
+Pliki:
+
+* [backend/pytest.ini](backend/pytest.ini) - konfiguracja `pytest`,
+* [backend/tests/conftest.py](backend/tests/conftest.py) - przygotowanie bazy testowej i wspólne fixture'y (`client`, `db`),
+* [backend/tests/test_api.py](backend/tests/test_api.py) - testy endpointów.
+
+Co jest testowane:
+
+| Endpoint | Przypadki poprawne | Przypadki błędów |
+|---|---|---|
+| `GET /health` | `200` | `503` (baza niedostępna) |
+| `GET /appointments` | `200`, filtr `tylko_dostepne` | `422` (zły parametr) |
+| `GET /appointments/{id}` | `200` | `404`, `422` (zły `id`) |
+| `POST /appointments` | `201` (z domyślnym `dostepna`) | `404` (lekarz nie istnieje / nieaktywny), `409` (zajęta godzina), `422` (brak pól, zły format, `lekarz_id` ≤ 0, godzina poza godzinami pracy, brak / pusty / za długi `autor`) |
+| `PATCH /appointments/{id}` | `200` (zmiana godziny, zmiana lekarza) | `404` (wizyta / lekarz nie istnieje, lekarz nieaktywny), `409`, `422` (puste body, złe dane, godzina poza godzinami pracy, brak `autor`) |
+| `DELETE /appointments/{id}` | `200` | `404`, `422` (zły `id`, brak `autor`) |
+| `GET /appointments/{id}/history` | `200` (historia danych startowych) | `404`, `422` (zły `id`) |
+| `GET /doctors` | `200` (sortowanie, filtr `tylko_aktywni`) | `422` (zły parametr) |
+| `GET /doctors/{id}` | `200` | `404`, `422` (zły `id`) |
+
+Testy zmiany od klienta (historia zmian):
+
+* `test_historia_dodanie_zmiana_usuniecie` - dodaje, zmienia i usuwa wizytę jako trzech różnych autorów (także z polskimi znakami) i sprawdza, że historia zawiera trzy wpisy w kolejności `DODANIE`, `ZMIANA`, `USUNIECIE` z właściwymi autorami, czasem oraz stanem przed i po; historia jest dostępna także po usunięciu wizyty,
+* `test_historia_danych_startowych` - wizyta z danych startowych ma wpis `DODANIE` autora `system (dane startowe)`,
+* `test_nieudana_operacja_nie_zapisuje_historii` - operacja zakończona błędem (`409`, `422`) nie zostawia wpisu w historii.
 
 ## Konfiguracja (zmienne środowiskowe)
 
@@ -418,5 +461,6 @@ Projekt powstawał z pomocą asystenta AI. W kodzie każde takie miejsce jest oz
 | [backend/main.py](backend/main.py) | przejście z Redisa na PostgreSQL, tabela lekarzy i `JOIN`, walidacja danych, `POST` po zmianie bazy, endpoint `PATCH` i historia zmian |
 | [frontend/app.py](frontend/app.py) | układ tabeli (`st.columns`), funkcja wyświetlająca błędy z backendu, okienko edycji wizyty, komunikaty po odświeżeniu strony |
 | [frontend/pages/wizyta.py](frontend/pages/wizyta.py) | wyszukiwanie wizyt po frazie |
+| [backend/tests/](backend/tests/), [backend/pytest.ini](backend/pytest.ini) | konfiguracja bazy testowej i testy endpointów |
 | [frontend/pages/historia.py](frontend/pages/historia.py) | ekran historii zmian |
 | README | ten plik został wygenerowany przez AI |

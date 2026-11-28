@@ -23,6 +23,7 @@ services:
     container_name: appointments_backend
     volumes:
       - ./backend:/app
+      - ./db:/db:ro
     environment:
       - DB_HOST=db
       - DB_PORT=5432

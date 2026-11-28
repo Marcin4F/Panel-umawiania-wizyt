@@ -80,7 +80,7 @@ def sprawdz_lekarza(conn, lekarz_id: int, godzina: str):
         )
     if not (lekarz["godzina_od"] <= time.fromisoformat(godzina) < lekarz["godzina_do"]):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Lekarz przyjmuje w godzinach "
                    f"{lekarz['godzina_od']:%H:%M}-{lekarz['godzina_do']:%H:%M}.",
         )
@@ -203,7 +203,7 @@ def update_appointment(appointment_id: int, payload: AppointmentUpdate,
                        autor: str = Query(..., min_length=1, max_length=80)):
     if payload.lekarz_id is None and payload.godzina is None and payload.dostepna is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Nie podano żadnych pól do zmiany.",
         )
 
