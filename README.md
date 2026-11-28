@@ -18,9 +18,9 @@ Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja
        * pole „Twoje imię i nazwisko” - wpisana wartość jest wysyłana jako `autor` przy każdej zmianie i trafia do historii; dopóki pole jest puste, przyciski dodawania, edycji i usuwania są nieaktywne,
        * formularz dodawania wizyty, w którym lekarza wybiera się z listy pobranej z `GET /doctors` (wysyłane jest `lekarz_id`),
        * filtr „Pokaż tylko dostępne wizyty” (`GET /appointments?tylko_dostepne=true`),
-       * tabela wizyt (ID, lekarz, godzina, specjalizacja, gabinet, dostępność) z przyciskami „Usuń” (`DELETE /appointments/{id}`) i „Historia” (przejście do ekranu historii tej wizyty) przy każdej wizycie,
-       * formularz edycji godziny i dostępności wybranej wizyty (`PATCH /appointments/{id}`).
-     * **Znajdź wizytę po ID** ([frontend/pages/wizyta.py](frontend/pages/wizyta.py)) - wyszukanie pojedynczej wizyty (`GET /appointments/{id}`).
+       * tabela wizyt (ID, lekarz, godzina, specjalizacja, gabinet, dostępność) z trzema przyciskami przy każdej wizycie: „Edytuj” (okienko z edycją godziny i dostępności, `PATCH /appointments/{id}`), „Usuń” (`DELETE /appointments/{id}`) i „Historia” (przejście do ekranu historii tej wizyty),
+       * po dodaniu, edycji lub usunięciu wizyty strona odświeża się i pokazuje komunikat o powodzeniu.
+     * **Wyszukaj wizytę** ([frontend/pages/wizyta.py](frontend/pages/wizyta.py)) - wyszukiwanie wizyt po frazie: po wpisaniu tekstu pokazuje się tabela wszystkich wizyt, w których fraza występuje w imieniu i nazwisku lekarza, godzinie, specjalizacji lub gabinecie (bez rozróżniania wielkości liter). Dane pochodzą z `GET /appointments`, a filtrowanie odbywa się na frontendzie.
      * **Szczegóły lekarza** ([frontend/pages/lekarze.py](frontend/pages/lekarze.py)) - wybór lekarza z listy i wyświetlenie jego danych: godzin pracy, gabinetu i statusu (`GET /doctors/{id}`).
      * **Historia zmian wizyty** ([frontend/pages/historia.py](frontend/pages/historia.py)) - tabela wpisów historii wybranej wizyty: kiedy, jaka operacja, kto oraz stan wizyty przed i po zmianie (`GET /appointments/{id}/history`). Działa także dla wizyt już usuniętych.
    * Każdy ekran sprawdza na starcie połączenie z backendem (`GET /health`).
@@ -416,6 +416,7 @@ Projekt powstawał z pomocą asystenta AI. W kodzie każde takie miejsce jest oz
 | [docker-compose.yml](docker-compose.yml), [backend/Dockerfile](backend/Dockerfile), [frontend/Dockerfile](frontend/Dockerfile) | przygotowanie konfiguracji kontenerów, sieci i healthchecków |
 | [db/init.sql](db/init.sql) | schemat bazy (w tym tabela `historia_wizyt`) i dane startowe |
 | [backend/main.py](backend/main.py) | przejście z Redisa na PostgreSQL, tabela lekarzy i `JOIN`, walidacja danych, `POST` po zmianie bazy, endpoint `PATCH` i historia zmian |
-| [frontend/app.py](frontend/app.py) | układ tabeli (`st.columns`), funkcja wyświetlająca błędy z backendu |
+| [frontend/app.py](frontend/app.py) | układ tabeli (`st.columns`), funkcja wyświetlająca błędy z backendu, okienko edycji wizyty, komunikaty po odświeżeniu strony |
+| [frontend/pages/wizyta.py](frontend/pages/wizyta.py) | wyszukiwanie wizyt po frazie |
 | [frontend/pages/historia.py](frontend/pages/historia.py) | ekran historii zmian |
 | README | ten plik został wygenerowany przez AI |
