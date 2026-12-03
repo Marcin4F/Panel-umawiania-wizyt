@@ -2,3 +2,18 @@
 __pycache__/
 venv/
 .venv/
+
+# # Python & pytest
+# __pycache__/
+# *.py[cod]
+# .pytest_cache/
+# .venv/
+# venv/
+
+# # Local config & editors
+# .env
+# .vscode/
+# .idea/
+# *.kubeconfig
+kubectl
+minikube-darwin-arm64

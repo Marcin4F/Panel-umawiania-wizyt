@@ -1,6 +1,6 @@
 # Projekt numer 31 - System umawiania wizyt u lekarza
 
-Aplikacja opiera się na architekturze trójwarstwowej, w której każdy z elementów działa w wyizolowanym kontenerze Docker.
+Aplikacja opiera się na architekturze trójwarstwowej, w której każdy z elementów działa w wyizolowanym kontenerze Docker lub jako niezależny Pod w klastrze Kubernetes (Minikube).
 
 ## Architektura i użyte technologie
 
@@ -9,7 +9,7 @@ frontend (Streamlit)  --HTTP/JSON-->  backend (FastAPI)  --SQL-->  db (PostgreSQ
         └──── siec_frontend ────┘             └──── siec_bazy ────┘
 ```
 
-Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja przechodzi przez API backendu. Wymusza to podział na dwie sieci Docker Compose: baza jest tylko w sieci `siec_bazy`, frontend tylko w `siec_frontend`, a backend w obu.
+Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja przechodzi przez API backendu. W wariancie Docker Compose wymusza to podział na dwie sieci (`siec_bazy` i `siec_frontend`), natomiast w klastrze Kubernetes komunikacja odbywa się przez wewnętrzne usługi DNS (`ClusterIP`: `db` oraz `backend`), a na zewnątrz wystawiony jest wyłącznie `frontend` (`NodePort`).
 
 1. **Warstwa prezentacji (Frontend)**
    * Technologia: `Python` + `Streamlit`
@@ -25,7 +25,7 @@ Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja
      * **Historia zmian wizyty** ([frontend/pages/historia.py](frontend/pages/historia.py)) - tabela wpisów historii wybranej wizyty: kiedy, jaka operacja, kto oraz stan wizyty przed i po zmianie (`GET /appointments/{id}/history`). Działa także dla wizyt już usuniętych.
    * Każdy ekran sprawdza na starcie połączenie z backendem (`GET /health`).
    * Kontener budowany z własnego [frontend/Dockerfile](frontend/Dockerfile) (obraz `python:3.13-alpine`, kod kopiowany do obrazu).
-   * Dostępny lokalnie pod adresem: `http://localhost:8501`
+   * Dostępny lokalnie pod adresem: `http://localhost:8501` (Docker Compose) lub przez tunel `minikube service frontend` (Kubernetes).
 
 2. **Warstwa logiki biznesowej (Backend)**
    * Technologia: `Python` + `FastAPI` + `Uvicorn` + `psycopg`
@@ -37,19 +37,68 @@ Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja
 3. **Warstwa danych (Baza danych)**
    * Technologia: `PostgreSQL 17` (oficjalny obraz `postgres:17-alpine` z Docker Hub)
    * Działanie: Relacyjna baza danych z tabelami `lekarze`, `wizyty` i `historia_wizyt` (opis w sekcji [Model danych](#model-danych)).
-   * Skrypt inicjalizujący [db/init.sql](db/init.sql) przy pierwszym uruchomieniu tworzy schemat i wstawia dane startowe (5 lekarzy, 11 wizyt i 11 wpisów historii).
-   * Dane są zapisywane w nazwanym wolumenie `pgdata`, więc przetrwają restart kontenerów.
-   * Baza nie ma opublikowanego portu - nie da się z nią połączyć z komputera hosta. Backend łączy się z nią przez wewnętrzną sieć `siec_bazy` pod nazwą hosta `db`.
+   * Skrypt inicjalizujący [db/init.sql](db/init.sql) przy pierwszym uruchomieniu tworzy schemat i wstawia dane startowe (5 lekarzy, 11 wizyt i 11 wpisów historii). W Kubernetes skrypt ten jest przekazywany jako `ConfigMap` (`postgres-init-sql`).
+   * Dane są zapisywane w nazwanym wolumenie `pgdata` (Docker Compose) lub `PersistentVolumeClaim` `pgdata-pvc` (Kubernetes), więc przetrwają restart kontenerów / Podów.
+   * Baza nie ma opublikowanego portu - nie da się z nią połączyć z komputera hosta. Backend łączy się z nią przez wewnętrzną sieć / DNS klastra pod nazwą hosta `db`.
 
 ### Kolejność uruchamiania i healthchecki
 
-Kolejność startu kontenerów jest wymuszona w [docker-compose.yml](docker-compose.yml) przez `depends_on` z `condition: service_healthy`:
+Kolejność startu kontenerów jest wymuszona w [docker-compose.yml](docker-compose.yml) przez `depends_on` z `condition: service_healthy` (oraz przez `readinessProbe` w manifestach Kubernetes):
 
-1. `db` - healthcheck: `pg_isready` (baza przyjmuje połączenia),
-2. `backend` - startuje dopiero, gdy `db` jest zdrowa; healthcheck: zapytanie `GET /health`,
+1. `db` - healthcheck / readinessProbe: `pg_isready` (baza przyjmuje połączenia),
+2. `backend` - startuje dopiero, gdy `db` jest zdrowa; healthcheck / readinessProbe: zapytanie `GET /health` (lub `GET /docs`),
 3. `frontend` - startuje dopiero, gdy `backend` jest zdrowy.
 
 ## Jak uruchomić projekt?
+
+Projekt można uruchomić na dwa sposoby: w klastrze **Kubernetes (Minikube)** lub klasycznie przez **Docker Compose**.
+
+### Wariant 1: Kubernetes (Minikube)
+
+Upewnij się, że masz zainstalowane narzędzia **Minikube**, **kubectl** oraz uruchomiony **Docker Desktop**. Manifesty znajdują się w katalogu [k8s/](k8s/):
+
+* [k8s/db-secret.yaml](k8s/db-secret.yaml) - `Secret` (`postgres-secret`) z danymi logowania do bazy,
+* [k8s/db.yaml](k8s/db.yaml) - `PersistentVolumeClaim` (`pgdata-pvc`), `StatefulSet` (`postgres`) oraz wewnętrzny `Service` (`db`),
+* [k8s/backend.yaml](k8s/backend.yaml) - `Deployment` (`backend`) oraz wewnętrzny `Service` (`backend`),
+* [k8s/frontend.yaml](k8s/frontend.yaml) - `Deployment` (`frontend`) oraz zewnętrzny `Service` typu `NodePort` (`frontend`, port `30501`).
+
+1. **Uruchom klaster i zbuduj obrazy bezpośrednio w Minikube:**
+
+```bash
+minikube start
+minikube image build -t wizyty-backend:v1 ./backend
+minikube image build -t wizyty-frontend:v1 ./frontend
+```
+
+2. **Utwórz ConfigMap ze skryptem inicjalizującym bazę i zastosuj manifesty:**
+
+```bash
+kubectl create configmap postgres-init-sql --from-file=init.sql=./db/init.sql
+kubectl apply -f k8s/db-secret.yaml
+kubectl apply -f k8s/db.yaml
+kubectl apply -f k8s/backend.yaml
+kubectl apply -f k8s/frontend.yaml
+```
+
+3. **Sprawdź stan Podów i otwórz aplikację w przeglądarce:**
+
+```bash
+kubectl get pods
+minikube service frontend
+```
+
+Przydatne polecenia Kubernetes:
+
+```bash
+kubectl logs -f deployment/backend                                            # podgląd logów backendu
+kubectl exec -it postgres-0 -- psql -U wizyty -d wizyty                      # konsola SQL bazy
+kubectl exec -it postgres-0 -- psql -U wizyty -d wizyty -c "SELECT * FROM lekarze;"         # podgląd lekarzy
+kubectl exec -it postgres-0 -- psql -U wizyty -d wizyty -c "SELECT * FROM historia_wizyt;"  # podgląd historii zmian
+kubectl delete -f k8s/                                                        # usunięcie zasobów (PVC zachowuje dane)
+kubectl delete pvc pgdata-pvc && kubectl delete configmap postgres-init-sql   # całkowite usunięcie danych i konfiguracji bazy
+```
+
+### Wariant 2: Docker Compose
 
 Upewnij się, że masz zainstalowane środowisko **Docker Desktop**. Następnie otwórz terminal w głównym folderze projektu i wpisz polecenie:
 
@@ -59,7 +108,7 @@ docker compose up --build
 
 Po zbudowaniu obrazów i uruchomieniu kontenerów, interfejs użytkownika będzie dostępny w przeglądarce pod adresem: `http://localhost:8501`
 
-Przydatne polecenia:
+Przydatne polecenia Docker Compose:
 
 ```bash
 docker compose logs -f backend                                  # podgląd logów backendu
@@ -70,7 +119,7 @@ docker compose down                                             # zatrzymanie ko
 docker compose down -v                                          # zatrzymanie i usunięcie danych z bazy
 ```
 
-Skrypt `db/init.sql` wykonuje się tylko wtedy, gdy wolumen z danymi jest pusty. Po zmianie schematu lub danych startowych należy zresetować bazę poleceniem `docker compose down -v`.
+Skrypt `db/init.sql` wykonuje się tylko wtedy, gdy wolumen z danymi (`pgdata` / `pgdata-pvc`) jest pusty. Po zmianie schematu lub danych startowych należy zresetować bazę (`docker compose down -v` lub usunięcie `pgdata-pvc` i odtworzenie `ConfigMap`).
 
 ## Testy
 
@@ -116,19 +165,19 @@ Testy zmiany od klienta (historia zmian):
 
 ## Konfiguracja (zmienne środowiskowe)
 
-Wszystkie ustawienia są przekazywane przez zmienne środowiskowe zdefiniowane w `docker-compose.yml`.
+Wszystkie ustawienia są przekazywane przez zmienne środowiskowe zdefiniowane w `docker-compose.yml` lub w manifestach Kubernetes (`postgres-secret` oraz `env` w `k8s/backend.yaml` i `k8s/frontend.yaml`).
 
-| Kontener | Zmienna | Wartość w compose | Opis |
-|---|---|---|---|
-| `db` | `POSTGRES_DB` | `wizyty` | nazwa tworzonej bazy |
-| `db` | `POSTGRES_USER` | `wizyty` | użytkownik bazy |
-| `db` | `POSTGRES_PASSWORD` | `wizyty` | hasło użytkownika |
-| `backend` | `DB_HOST` | `db` | adres serwera bazy (nazwa usługi w compose) |
-| `backend` | `DB_PORT` | `5432` | port bazy |
-| `backend` | `DB_NAME` | `wizyty` | nazwa bazy |
-| `backend` | `DB_USER` | `wizyty` | użytkownik bazy |
-| `backend` | `DB_PASSWORD` | `wizyty` | hasło użytkownika |
-| `frontend` | `BACKEND_URL` | `http://backend:8000` | adres API backendu |
+| Kontener / Pod | Zmienna | Wartość | Źródło w Kubernetes | Opis |
+|---|---|---|---|---|
+| `db` (`postgres-0`) | `POSTGRES_DB` | `wizyty` | `Secret: postgres-secret` | nazwa tworzonej bazy |
+| `db` (`postgres-0`) | `POSTGRES_USER` | `wizyty` | `Secret: postgres-secret` | użytkownik bazy |
+| `db` (`postgres-0`) | `POSTGRES_PASSWORD` | `wizyty` | `Secret: postgres-secret` | hasło użytkownika |
+| `backend` | `DB_HOST` | `db` | `Deployment` (`env`) | adres serwera bazy (nazwa usługi `Service`) |
+| `backend` | `DB_PORT` | `5432` | `Deployment` (`env`) | port bazy |
+| `backend` | `DB_NAME` | `wizyty` | `Secret: postgres-secret` | nazwa bazy |
+| `backend` | `DB_USER` | `wizyty` | `Secret: postgres-secret` | użytkownik bazy |
+| `backend` | `DB_PASSWORD` | `wizyty` | `Secret: postgres-secret` | hasło użytkownika |
+| `frontend` | `BACKEND_URL` | `http://backend:8000` | `Deployment` (`env`) | adres API backendu |
 
 ## Model danych
 
@@ -457,6 +506,7 @@ Projekt powstawał z pomocą asystenta AI. W kodzie każde takie miejsce jest oz
 |---|---|
 | Struktura projektu | zaplanowanie układu plików i trzech kontenerów |
 | [docker-compose.yml](docker-compose.yml), [backend/Dockerfile](backend/Dockerfile), [frontend/Dockerfile](frontend/Dockerfile) | przygotowanie konfiguracji kontenerów, sieci i healthchecków |
+| [k8s/](k8s/) (`db-secret.yaml`, `db.yaml`, `backend.yaml`, `frontend.yaml`) | przygotowanie manifestów Kubernetes (`StatefulSet`, `Deployment`, `Service`, `Secret`, `PersistentVolumeClaim`) dla Minikube |
 | [db/init.sql](db/init.sql) | schemat bazy (w tym tabela `historia_wizyt`) i dane startowe |
 | [backend/main.py](backend/main.py) | przejście z Redisa na PostgreSQL, tabela lekarzy i `JOIN`, walidacja danych, `POST` po zmianie bazy, endpoint `PATCH` i historia zmian |
 | [frontend/app.py](frontend/app.py) | układ tabeli (`st.columns`), funkcja wyświetlająca błędy z backendu, okienko edycji wizyty, komunikaty po odświeżeniu strony |
