@@ -1,12 +1,14 @@
 import os
+import json
 from typing import Optional
-from fastapi import FastAPI, HTTPException, status, Query
+from fastapi import FastAPI, HTTPException, status, Query, Response
 from pydantic import BaseModel, Field
 import psycopg
 from psycopg.rows import dict_row
 from datetime import time
 from psycopg import errors
 from psycopg.types.json import Jsonb
+from redis import Redis, RedisError
 
 # Pomoc AI przy przejściu na postgreSQL z redis
 DB_HOST = os.getenv("DB_HOST", "db")
@@ -16,6 +18,12 @@ DB_USER = os.getenv("DB_USER", "wizyty")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "wizyty")
 
 app = FastAPI(title="Panel umawiania wizyt API")
+
+redis_client = Redis(
+    host=os.getenv("REDIS_HOST", "redis"),
+    port=int(os.getenv("REDIS_PORT", "6379")),
+    decode_responses=True,
+)
 
 
 def polacz():
@@ -58,6 +66,15 @@ WIZYTA_SELECT = """
     JOIN lekarze l ON l.id = w.lekarz_id
 """
 
+def klucz_wizyt(tylko_dostepne: bool) -> str:
+    return f"appointments:tylko_dostepne={tylko_dostepne}"
+
+def wyczysc_cache_wizyt() -> None:
+    try:
+        redis_client.delete(klucz_wizyt(True), klucz_wizyt(False))
+    except RedisError:
+        pass
+
 def zapisz_historie(conn, wizyta_id: int, operacja: str, autor: str, przed=None, po=None):
     # wpis w tej samej transakcji co zmiana wizyty
     conn.execute(
@@ -99,14 +116,32 @@ def health_check():
 
 
 @app.get("/appointments")
-def get_all_appointments(tylko_dostepne: bool = Query(False)):
+def get_all_appointments(response: Response, tylko_dostepne: bool = Query(False)):
+    cache_key = klucz_wizyt(tylko_dostepne)
+
+    try:
+        cached = redis_client.get(cache_key)
+        if cached is not None:
+            response.headers["X-Cache"] = "HIT"
+            return json.loads(cached)
+    except RedisError:
+        pass
+
     sql = WIZYTA_SELECT
     if tylko_dostepne:
         sql += " WHERE w.dostepna = TRUE"
     sql += " ORDER BY w.id"
 
     with polacz() as conn:
-        return conn.execute(sql).fetchall()
+        wynik = conn.execute(sql).fetchall()
+
+    try:
+        redis_client.setex(cache_key, 60, json.dumps(wynik))  # cache na 60 sekund
+    except RedisError:
+        pass
+
+    response.headers["X-Cache"] = "MISS"
+    return wynik
 
 
 @app.get("/appointments/{appointment_id}")
@@ -154,11 +189,24 @@ def delete_appointment(appointment_id: int, autor: str = Query(..., min_length=1
                 detail=f"Wizyta o ID {appointment_id} nie istnieje.",
             )
         zapisz_historie(conn, appointment_id, "USUNIECIE", autor, przed=usunieta)
+
+    wyczysc_cache_wizyt()  # po zmianie wizyty trzeba wyczyścić cache
+    
     return {"message": f"Wizyta o ID {appointment_id} została usunięta."}
 
 
 @app.get("/doctors")
-def get_all_doctors(tylko_aktywni: bool = Query(True)):
+def get_all_doctors(response: Response, tylko_aktywni: bool = Query(True)):
+    cache_key = f"doctors:tylko_aktywni={tylko_aktywni}"
+
+    try:
+        cached = redis_client.get(cache_key)
+        if cached is not None:
+            response.headers["X-Cache"] = "HIT"
+            return json.loads(cached)
+    except RedisError:
+        pass
+
     # to_char, żeby godziny w JSON-ie miały format "08:00", a nie "08:00:00"
     sql = """
         SELECT id, imie, nazwisko, specjalizacja,
@@ -172,7 +220,15 @@ def get_all_doctors(tylko_aktywni: bool = Query(True)):
     sql += " ORDER BY nazwisko, imie"
 
     with polacz() as conn:
-        return conn.execute(sql).fetchall()
+        wynik = conn.execute(sql).fetchall()
+
+    try:
+        redis_client.setex(cache_key, 60, json.dumps(wynik))
+    except RedisError:
+        pass
+
+    response.headers["X-Cache"] = "MISS"
+    return wynik
 
 
 @app.get("/doctors/{doctor_id}")
@@ -235,6 +291,8 @@ def update_appointment(appointment_id: int, payload: AppointmentUpdate,
 
         zapisz_historie(conn, appointment_id, "ZMIANA", autor, przed=przed, po=po)
         return conn.execute(WIZYTA_SELECT + " WHERE w.id = %s", (appointment_id,)).fetchone()
+    
+    wyczysc_cache_wizyt()  # po zmianie wizyty trzeba wyczyścić cache
 
 
 # Przygotowane przy pomocy AI

@@ -258,3 +258,59 @@ def test_pobranie_nieistniejacego_lekarza(client):
 
 def test_pobranie_lekarza_zle_id(client):
     assert client.get("/doctors/abc").status_code == 422
+
+
+# --- Testy cache (Redis) ---
+
+
+def test_cache_wizyt_hit_i_uniewaznianie(client):
+    # 1. Pierwsze zapytanie -> brak w Redis (MISS)
+    res1 = client.get("/appointments")
+    assert res1.status_code == 200
+    assert res1.headers["X-Cache"] == "MISS"
+
+    # 2. Drugie zapytanie -> odpowiedź z Redis (HIT)
+    res2 = client.get("/appointments")
+    assert res2.status_code == 200
+    assert res2.headers["X-Cache"] == "HIT"
+    assert res2.json() == res1.json()
+
+    # 3. Dodanie wizyty (POST) unieważnia cache
+    post_res = client.post(
+        "/appointments?autor=Jan%20Kowalski",
+        json={"lekarz_id": 1, "godzina": "13:00", "dostepna": True},
+    )
+    assert post_res.status_code == 201
+
+    res3 = client.get("/appointments")
+    assert res3.status_code == 200
+    assert res3.headers["X-Cache"] == "MISS"
+    assert len(res3.json()) == len(res1.json()) + 1
+
+    # 4. Edycja (PATCH) i usunięcie (DELETE) również unieważniają cache
+    nowe_id = post_res.json()["id"]
+    client.get("/appointments")  # rozgrzanie cache (HIT)
+
+    patch_res = client.patch(
+        f"/appointments/{nowe_id}?autor=Jan%20Kowalski",
+        json={"dostepna": False},
+    )
+    assert patch_res.status_code == 200
+    assert client.get("/appointments").headers["X-Cache"] == "MISS"
+
+    del_res = client.delete(f"/appointments/{nowe_id}?autor=Jan%20Kowalski")
+    assert del_res.status_code == 200
+    assert client.get("/appointments").headers["X-Cache"] == "MISS"
+
+
+def test_cache_lekarzy_hit_i_miss(client):
+    res1 = client.get("/doctors")
+    assert res1.status_code == 200
+    assert res1.headers["X-Cache"] == "MISS"
+
+    res2 = client.get("/doctors")
+    assert res2.status_code == 200
+    assert res2.headers["X-Cache"] == "HIT"
+    assert res2.json() == res1.json()
+
+#testy redis zrealizowane przy pomocy AI
