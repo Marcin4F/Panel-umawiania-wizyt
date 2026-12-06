@@ -65,3 +65,5 @@ spec:
   ports:
     - port: 5432
       targetPort: 5432
+
+#Plik zrealizowany przy pomocy AI

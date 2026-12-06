@@ -4,10 +4,13 @@ from pathlib import Path
 import psycopg
 import pytest
 
+
 # testy działają na osobnej bazie, żeby nie zmieniać danych aplikacji
 os.environ["DB_NAME"] = "wizyty_test"
 import main
+from main import redis_client
 from fastapi.testclient import TestClient
+from redis.exceptions import RedisError
 
 INIT_SQL = (Path(__file__).resolve().parents[2] / "db" / "init.sql").read_text(encoding="utf-8")
 
@@ -38,6 +41,10 @@ def dane_startowe():
     with polacz("wizyty_test") as conn:
         conn.execute("TRUNCATE historia_wizyt, wizyty, lekarze RESTART IDENTITY")
         conn.execute(INIT_SQL)
+    try:
+        redis_client.flushdb()
+    except RedisError:
+        pass
 
 
 @pytest.fixture
