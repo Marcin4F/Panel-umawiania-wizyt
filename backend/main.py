@@ -19,9 +19,12 @@ DB_PASSWORD = os.getenv("DB_PASSWORD", "wizyty")
 
 app = FastAPI(title="Panel umawiania wizyt API")
 
+raw_redis_port = os.getenv("REDIS_PORT", "6379")
+redis_port = int(raw_redis_port.rsplit(":", 1)[-1])
+
 redis_client = Redis(
     host=os.getenv("REDIS_HOST", "redis"),
-    port=int(os.getenv("REDIS_PORT", "6379")),
+    port=redis_port,
     decode_responses=True,
 )
 
@@ -173,7 +176,10 @@ def create_appointment(payload: AppointmentCreate, autor: str = Query(..., min_l
                 detail=f"Lekarz ma już wizytę o godzinie {payload.godzina}.",
             )
         zapisz_historie(conn, nowa["id"], "DODANIE", autor, po=nowa)
-        return conn.execute(WIZYTA_SELECT + " WHERE w.id = %s", (nowa["id"],)).fetchone()
+        wynik = conn.execute(WIZYTA_SELECT + " WHERE w.id = %s", (nowa["id"],)).fetchone()
+
+    wyczysc_cache_wizyt()
+    return wynik
 
 
 @app.delete("/appointments/{appointment_id}", status_code=status.HTTP_200_OK)
@@ -190,8 +196,7 @@ def delete_appointment(appointment_id: int, autor: str = Query(..., min_length=1
             )
         zapisz_historie(conn, appointment_id, "USUNIECIE", autor, przed=usunieta)
 
-    wyczysc_cache_wizyt()  # po zmianie wizyty trzeba wyczyścić cache
-    
+    wyczysc_cache_wizyt()
     return {"message": f"Wizyta o ID {appointment_id} została usunięta."}
 
 
@@ -290,10 +295,10 @@ def update_appointment(appointment_id: int, payload: AppointmentUpdate,
             )
 
         zapisz_historie(conn, appointment_id, "ZMIANA", autor, przed=przed, po=po)
-        return conn.execute(WIZYTA_SELECT + " WHERE w.id = %s", (appointment_id,)).fetchone()
-    
-    wyczysc_cache_wizyt()  # po zmianie wizyty trzeba wyczyścić cache
+        wynik = conn.execute(WIZYTA_SELECT + " WHERE w.id = %s", (appointment_id,)).fetchone()
 
+    wyczysc_cache_wizyt()  # po zmianie wizyty trzeba wyczyścić cache
+    return wynik
 
 # Przygotowane przy pomocy AI
 @app.get("/appointments/{appointment_id}/history")
