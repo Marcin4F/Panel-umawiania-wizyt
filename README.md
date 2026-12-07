@@ -1,15 +1,16 @@
 # Projekt numer 31 - System umawiania wizyt u lekarza
 
-Aplikacja opiera się na architekturze trójwarstwowej, w której każdy z elementów działa w wyizolowanym kontenerze Docker lub jako niezależny Pod w klastrze Kubernetes (Minikube).
+Aplikacja opiera się na architekturze trójwarstwowej, w której każdy z elementów działa w wyizolowanym kontenerze Docker lub jako niezależny Pod w klastrze Kubernetes (Minikube). Dodatkowo backend korzysta z pamięci podręcznej Redis (osobny kontener / Pod).
 
 ## Architektura i użyte technologie
 
 ```
 frontend (Streamlit)  --HTTP/JSON-->  backend (FastAPI)  --SQL-->  db (PostgreSQL)
-        └──── siec_frontend ────┘             └──── siec_bazy ────┘
+        └──── siec_frontend ────┘             │    └──── siec_bazy ────┘
+                                              └──cache──>  redis (Redis)   (też w siec_bazy)
 ```
 
-Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja przechodzi przez API backendu. W wariancie Docker Compose wymusza to podział na dwie sieci (`siec_bazy` i `siec_frontend`), natomiast w klastrze Kubernetes komunikacja odbywa się przez wewnętrzne usługi DNS (`ClusterIP`: `db` oraz `backend`), a na zewnątrz wystawiony jest wyłącznie `frontend` (`NodePort`).
+Frontend nigdy nie łączy się bezpośrednio z bazą danych ani z Redisem - cała komunikacja przechodzi przez API backendu. W wariancie Docker Compose wymusza to podział na dwie sieci (`siec_bazy` z `db` i `redis` oraz `siec_frontend`), natomiast w klastrze Kubernetes komunikacja odbywa się przez wewnętrzne usługi DNS (`ClusterIP`: `db`, `redis` oraz `backend`), a na zewnątrz wystawiony jest wyłącznie `frontend` (`NodePort`).
 
 1. **Warstwa prezentacji (Frontend)**
    * Technologia: `Python` + `Streamlit`
@@ -28,8 +29,8 @@ Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja
    * Dostępny lokalnie pod adresem: `http://localhost:8501` (Docker Compose) lub przez tunel `minikube service frontend` (Kubernetes).
 
 2. **Warstwa logiki biznesowej (Backend)**
-   * Technologia: `Python` + `FastAPI` + `Uvicorn` + `psycopg`
-   * Działanie: Wystawia REST API (opisane niżej), waliduje dane wejściowe i wykonuje zapytania SQL do bazy. Każde dodanie, zmiana i usunięcie wizyty zapisuje wpis w historii zmian w tej samej transakcji co sama operacja (opis w sekcji [Historia zmian](#historia-zmian)).
+   * Technologia: `Python` + `FastAPI` + `Uvicorn` + `psycopg` + `redis`
+   * Działanie: Wystawia REST API (opisane niżej), waliduje dane wejściowe i wykonuje zapytania SQL do bazy. Każde dodanie, zmiana i usunięcie wizyty zapisuje wpis w historii zmian w tej samej transakcji co sama operacja (opis w sekcji [Historia zmian](#historia-zmian)). Listy wizyt i lekarzy są przechowywane w cache Redis (opis w sekcji [Cache odpowiedzi (Redis)](#cache-odpowiedzi-redis)).
    * Kontener budowany z własnego [backend/Dockerfile](backend/Dockerfile). Do kontenera montowany jest też katalog `db/` (tylko do odczytu), z którego testy wczytują schemat bazy.
    * Testy automatyczne endpointów: [backend/tests/](backend/tests/) (opis w sekcji [Testy](#testy)).
    * Dostępny lokalnie pod adresem: `http://localhost:8000` (interaktywna dokumentacja API: `http://localhost:8000/docs`)
@@ -41,13 +42,22 @@ Frontend nigdy nie łączy się bezpośrednio z bazą danych - cała komunikacja
    * Dane są zapisywane w nazwanym wolumenie `pgdata` (Docker Compose) lub `PersistentVolumeClaim` `pgdata-pvc` (Kubernetes), więc przetrwają restart kontenerów / Podów.
    * Baza nie ma opublikowanego portu - nie da się z nią połączyć z komputera hosta. Backend łączy się z nią przez wewnętrzną sieć / DNS klastra pod nazwą hosta `db`.
 
+4. **Pamięć podręczna (Redis)**
+   * Technologia: `Redis 7` (oficjalny obraz `redis:7-alpine` z Docker Hub)
+   * Działanie: Przechowuje przez 60 sekund gotowe odpowiedzi `GET /appointments` i `GET /doctors`, żeby kolejne odczyty nie musiały pytać bazy (opis w sekcji [Cache odpowiedzi (Redis)](#cache-odpowiedzi-redis)).
+   * Dane w Redisie nie są trwałe (brak wolumenu) - to tylko kopia danych z bazy, więc ich utrata nie ma znaczenia.
+   * Redis nie ma opublikowanego portu; backend łączy się z nim przez sieć `siec_bazy` / DNS klastra pod nazwą hosta `redis`.
+
 ### Kolejność uruchamiania i healthchecki
 
 Kolejność startu kontenerów jest wymuszona w [docker-compose.yml](docker-compose.yml) przez `depends_on` z `condition: service_healthy` (oraz przez `readinessProbe` w manifestach Kubernetes):
 
 1. `db` - healthcheck / readinessProbe: `pg_isready` (baza przyjmuje połączenia),
-2. `backend` - startuje dopiero, gdy `db` jest zdrowa; healthcheck / readinessProbe: zapytanie `GET /health` (lub `GET /docs`),
-3. `frontend` - startuje dopiero, gdy `backend` jest zdrowy.
+2. `redis` - healthcheck / readinessProbe: `redis-cli ping`,
+3. `backend` - startuje dopiero, gdy `db` i `redis` są zdrowe; healthcheck / readinessProbe: zapytanie `GET /health` (lub `GET /docs`),
+4. `frontend` - startuje dopiero, gdy `backend` jest zdrowy.
+
+`GET /health` sprawdza tylko bazę danych, nie Redisa - backend działa także bez cache (patrz [Cache odpowiedzi (Redis)](#cache-odpowiedzi-redis)).
 
 ## Jak uruchomić projekt?
 
@@ -59,6 +69,7 @@ Upewnij się, że masz zainstalowane narzędzia **Minikube**, **kubectl** oraz u
 
 * [k8s/db-secret.yaml](k8s/db-secret.yaml) - `Secret` (`postgres-secret`) z danymi logowania do bazy,
 * [k8s/db.yaml](k8s/db.yaml) - `PersistentVolumeClaim` (`pgdata-pvc`), `StatefulSet` (`postgres`) oraz wewnętrzny `Service` (`db`),
+* [k8s/redis.yaml](k8s/redis.yaml) - `Deployment` (`redis`) oraz wewnętrzny `Service` (`redis`),
 * [k8s/backend.yaml](k8s/backend.yaml) - `Deployment` (`backend`) oraz wewnętrzny `Service` (`backend`),
 * [k8s/frontend.yaml](k8s/frontend.yaml) - `Deployment` (`frontend`) oraz zewnętrzny `Service` typu `NodePort` (`frontend`, port `30501`).
 
@@ -76,6 +87,7 @@ minikube image build -t wizyty-frontend:v1 ./frontend
 kubectl create configmap postgres-init-sql --from-file=init.sql=./db/init.sql
 kubectl apply -f k8s/db-secret.yaml
 kubectl apply -f k8s/db.yaml
+kubectl apply -f k8s/redis.yaml
 kubectl apply -f k8s/backend.yaml
 kubectl apply -f k8s/frontend.yaml
 ```
@@ -115,6 +127,7 @@ docker compose logs -f backend                                  # podgląd logó
 docker compose exec db psql -U wizyty -d wizyty                 # konsola SQL bazy
 docker compose exec db psql -U wizyty -d wizyty -c "SELECT * FROM lekarze;"   # podgląd lekarzy
 docker compose exec db psql -U wizyty -d wizyty -c "SELECT * FROM historia_wizyt;"   # podgląd historii zmian
+docker compose exec redis redis-cli KEYS '*'                    # podgląd kluczy w cache
 docker compose down                                             # zatrzymanie kontenerów (dane zostają)
 docker compose down -v                                          # zatrzymanie i usunięcie danych z bazy
 ```
@@ -129,12 +142,13 @@ Testy automatyczne endpointów backendu (`pytest`) uruchamia jedno polecenie w g
 docker compose run --rm --build backend pytest
 ```
 
-Polecenie buduje obraz backendu (instaluje `pytest` i `httpx2` z [backend/requirements.txt](backend/requirements.txt)), w razie potrzeby uruchamia bazę danych, wykonuje testy w osobnym, tymczasowym kontenerze i usuwa go po zakończeniu. Działa zarówno przy uruchomionej aplikacji, jak i bez niej. Oczekiwany wynik to `48 passed`.
+Polecenie buduje obraz backendu (instaluje `pytest` i `httpx2` z [backend/requirements.txt](backend/requirements.txt)), w razie potrzeby uruchamia bazę danych i Redisa, wykonuje testy w osobnym, tymczasowym kontenerze i usuwa go po zakończeniu. Działa zarówno przy uruchomionej aplikacji, jak i bez niej. Oczekiwany wynik to `50 passed`.
 
 Jak to działa:
 
-* Testy nie zmieniają danych aplikacji. Na początku tworzona jest osobna baza `wizyty_test` (na tym samym serwerze PostgreSQL) ze schematem z [db/init.sql](db/init.sql), a po zakończeniu testów jest usuwana.
-* Przed każdym testem dane startowe są przywracane (`TRUNCATE ... RESTART IDENTITY` i ponowne wczytanie `init.sql`), więc każdy test zaczyna od tych samych 5 lekarzy i 11 wizyt, a testy nie zależą od siebie nawzajem.
+* Testy nie zmieniają danych aplikacji w bazie. Na początku tworzona jest osobna baza `wizyty_test` (na tym samym serwerze PostgreSQL) ze schematem z [db/init.sql](db/init.sql), a po zakończeniu testów jest usuwana.
+* Przed każdym testem dane startowe są przywracane (`TRUNCATE ... RESTART IDENTITY` i ponowne wczytanie `init.sql`), a cache Redis jest czyszczony (`FLUSHDB`), więc każdy test zaczyna od tych samych 5 lekarzy i 11 wizyt i pustego cache, a testy nie zależą od siebie nawzajem.
+* Testy używają tego samego Redisa co aplikacja, więc czyszczą też jej cache. Nie powoduje to utraty danych (aplikacja przy następnym odczycie pobierze dane z bazy), ale nie należy korzystać z aplikacji w trakcie testów, bo jej odpowiedzi mogłyby trafić do cache testów i odwrotnie.
 * Endpointy są wywoływane przez `TestClient` z FastAPI, bez uruchamiania serwera HTTP, ale na prawdziwej bazie.
 
 Pliki:
@@ -148,13 +162,13 @@ Co jest testowane:
 | Endpoint | Przypadki poprawne | Przypadki błędów |
 |---|---|---|
 | `GET /health` | `200` | `503` (baza niedostępna) |
-| `GET /appointments` | `200`, filtr `tylko_dostepne` | `422` (zły parametr) |
+| `GET /appointments` | `200`, filtr `tylko_dostepne`, cache (`X-Cache: MISS` → `HIT`, czyszczenie po `POST` / `PATCH` / `DELETE`) | `422` (zły parametr) |
 | `GET /appointments/{id}` | `200` | `404`, `422` (zły `id`) |
 | `POST /appointments` | `201` (z domyślnym `dostepna`) | `404` (lekarz nie istnieje / nieaktywny), `409` (zajęta godzina), `422` (brak pól, zły format, `lekarz_id` ≤ 0, godzina poza godzinami pracy, brak / pusty / za długi `autor`) |
 | `PATCH /appointments/{id}` | `200` (zmiana godziny, zmiana lekarza) | `404` (wizyta / lekarz nie istnieje, lekarz nieaktywny), `409`, `422` (puste body, złe dane, godzina poza godzinami pracy, brak `autor`) |
 | `DELETE /appointments/{id}` | `200` | `404`, `422` (zły `id`, brak `autor`) |
 | `GET /appointments/{id}/history` | `200` (historia danych startowych) | `404`, `422` (zły `id`) |
-| `GET /doctors` | `200` (sortowanie, filtr `tylko_aktywni`) | `422` (zły parametr) |
+| `GET /doctors` | `200` (sortowanie, filtr `tylko_aktywni`), cache (`X-Cache: MISS` → `HIT`) | `422` (zły parametr) |
 | `GET /doctors/{id}` | `200` | `404`, `422` (zły `id`) |
 
 Testy zmiany od klienta (historia zmian):
@@ -163,9 +177,14 @@ Testy zmiany od klienta (historia zmian):
 * `test_historia_danych_startowych` - wizyta z danych startowych ma wpis `DODANIE` autora `system (dane startowe)`,
 * `test_nieudana_operacja_nie_zapisuje_historii` - operacja zakończona błędem (`409`, `422`) nie zostawia wpisu w historii.
 
+Testy cache (Redis):
+
+* `test_cache_wizyt_hit_i_uniewaznianie` - pierwsze `GET /appointments` zwraca `X-Cache: MISS`, drugie `HIT` z tymi samymi danymi; po `POST`, `PATCH` i `DELETE` kolejny odczyt znowu jest `MISS` i zawiera aktualne dane,
+* `test_cache_lekarzy_hit_i_miss` - pierwsze `GET /doctors` zwraca `MISS`, drugie `HIT` z tymi samymi danymi.
+
 ## Konfiguracja (zmienne środowiskowe)
 
-Wszystkie ustawienia są przekazywane przez zmienne środowiskowe zdefiniowane w `docker-compose.yml` lub w manifestach Kubernetes (`postgres-secret` oraz `env` w `k8s/backend.yaml` i `k8s/frontend.yaml`).
+Wszystkie ustawienia są przekazywane przez zmienne środowiskowe zdefiniowane w `docker-compose.yml` lub w manifestach Kubernetes (`postgres-secret` oraz `env` w `k8s/backend.yaml` i `k8s/frontend.yaml`). Zmienne, których nie ustawiono, przyjmują w backendzie wartości domyślne z kolumny „Wartość”.
 
 | Kontener / Pod | Zmienna | Wartość | Źródło w Kubernetes | Opis |
 |---|---|---|---|---|
@@ -177,7 +196,11 @@ Wszystkie ustawienia są przekazywane przez zmienne środowiskowe zdefiniowane w
 | `backend` | `DB_NAME` | `wizyty` | `Secret: postgres-secret` | nazwa bazy |
 | `backend` | `DB_USER` | `wizyty` | `Secret: postgres-secret` | użytkownik bazy |
 | `backend` | `DB_PASSWORD` | `wizyty` | `Secret: postgres-secret` | hasło użytkownika |
+| `backend` | `REDIS_HOST` | `redis` | nieustawiona (wartość domyślna) | adres serwera Redis (nazwa usługi `Service`) |
+| `backend` | `REDIS_PORT` | `6379` | ustawiana automatycznie przez Kubernetes | port Redisa (patrz uwaga niżej) |
 | `frontend` | `BACKEND_URL` | `http://backend:8000` | `Deployment` (`env`) | adres API backendu |
+
+**Uwaga o `REDIS_PORT`:** Kubernetes dla każdej usługi `Service` automatycznie dodaje do Podów zmienne środowiskowe, a dla usługi o nazwie `redis` jest to m.in. `REDIS_PORT=tcp://<adres IP usługi>:6379`. Dlatego backend bierze z tej zmiennej tylko część po ostatnim dwukropku, więc działa zarówno z samym numerem portu (`6379`), jak i z wartością w formacie Kubernetes.
 
 ## Model danych
 
@@ -260,6 +283,21 @@ Wymaganie klienta: *„Klient chce wiedzieć kto i kiedy zmienił, dodał lub us
 * **Spójność** - operacja na wizycie i zapis do historii wykonują się w jednej transakcji. Jeśli operacja się nie powiedzie (np. `404`, `409`), nie zostaje też żaden wpis w historii.
 * **Usunięte wizyty** - historia zostaje po usunięciu wizyty, więc `GET /appointments/{id}/history` działa także dla nich.
 
+## Cache odpowiedzi (Redis)
+
+Odpowiedzi list, które frontend pobiera najczęściej, są przechowywane w Redisie:
+
+| Endpoint | Klucz w Redisie | Czas życia | Kiedy jest czyszczony |
+|---|---|---|---|
+| `GET /appointments` | `appointments:tylko_dostepne=False` / `appointments:tylko_dostepne=True` | 60 s | po każdym udanym `POST`, `PATCH` i `DELETE` na `/appointments` (oba klucze) |
+| `GET /doctors` | `doctors:tylko_aktywni=True` / `doctors:tylko_aktywni=False` | 60 s | tylko po upływie czasu życia (API nie zmienia lekarzy) |
+
+* Odpowiedź tych endpointów ma nagłówek `X-Cache`: `HIT` - dane pochodzą z Redisa, `MISS` - dane pobrano z bazy i zapisano w Redisie.
+* Cache jest czyszczony dopiero po zatwierdzeniu transakcji, więc nie zostaje w nim stan sprzed zmiany. Operacja zakończona błędem (np. `404`, `409`) nie czyści cache.
+* Zmiany wprowadzone bezpośrednio w bazie (np. dezaktywacja lekarza przez `psql`) będą widoczne w listach dopiero po wygaśnięciu klucza, czyli najpóźniej po 60 sekundach.
+* Jeśli Redis jest niedostępny, backend nie zwraca błędu - pomija cache i za każdym razem pobiera dane z bazy (wtedy nagłówek ma wartość `MISS`).
+* Pojedyncze rekordy (`GET /appointments/{id}`, `GET /doctors/{id}`) oraz historia zmian zawsze są pobierane z bazy.
+
 ## API backendu
 
 Wszystkie dane są przesyłane w formacie **JSON** (nagłówek `Content-Type: application/json`).
@@ -338,15 +376,15 @@ Endpointy oznaczone **(autor)** wymagają parametru `?autor=...` (1-80 znaków),
 | Metoda | Ścieżka | Opis | Kody odpowiedzi |
 |---|---|---|---|
 | `GET` | `/health` | stan backendu i połączenia z bazą | `200`, `503` |
-| `GET` | `/appointments` | lista wszystkich wizyt, posortowana po `id` | `200` |
-| `GET` | `/appointments?tylko_dostepne=true` | lista tylko wolnych terminów | `200` |
+| `GET` | `/appointments` | lista wszystkich wizyt, posortowana po `id` (cache, nagłówek `X-Cache`) | `200` |
+| `GET` | `/appointments?tylko_dostepne=true` | lista tylko wolnych terminów (cache, nagłówek `X-Cache`) | `200` |
 | `GET` | `/appointments/{id}` | pojedyncza wizyta | `200`, `404`, `422` |
 | `POST` | `/appointments?autor=...` | dodanie nowej wizyty **(autor)** | `201`, `404`, `409`, `422` |
 | `PATCH` | `/appointments/{id}?autor=...` | zmiana wybranych pól wizyty **(autor)** | `200`, `404`, `409`, `422` |
 | `DELETE` | `/appointments/{id}?autor=...` | usunięcie wizyty **(autor)** | `200`, `404`, `422` |
 | `GET` | `/appointments/{id}/history` | historia zmian wizyty (także usuniętej), w kolejności zapisu | `200`, `404`, `422` |
-| `GET` | `/doctors` | lista aktywnych lekarzy, posortowana po nazwisku i imieniu | `200` |
-| `GET` | `/doctors?tylko_aktywni=false` | lista wszystkich lekarzy, także nieaktywnych | `200` |
+| `GET` | `/doctors` | lista aktywnych lekarzy, posortowana po nazwisku i imieniu (cache, nagłówek `X-Cache`) | `200` |
+| `GET` | `/doctors?tylko_aktywni=false` | lista wszystkich lekarzy, także nieaktywnych (cache, nagłówek `X-Cache`) | `200` |
 | `GET` | `/doctors/{id}` | pojedynczy lekarz | `200`, `404`, `422` |
 
 ### Przykłady
@@ -363,7 +401,7 @@ Gdy baza jest niedostępna → `503 Service Unavailable`:
 { "detail": "Baza danych niedostępna: ..." }
 ```
 
-**`GET /appointments`** → `200 OK`
+**`GET /appointments`** → `200 OK` (nagłówek `X-Cache: MISS` przy pierwszym odczycie, `X-Cache: HIT` przy kolejnych w ciągu 60 s)
 
 ```json
 [
@@ -506,11 +544,11 @@ Projekt powstawał z pomocą asystenta AI. W kodzie każde takie miejsce jest oz
 |---|---|
 | Struktura projektu | zaplanowanie układu plików i trzech kontenerów |
 | [docker-compose.yml](docker-compose.yml), [backend/Dockerfile](backend/Dockerfile), [frontend/Dockerfile](frontend/Dockerfile) | przygotowanie konfiguracji kontenerów, sieci i healthchecków |
-| [k8s/](k8s/) (`db-secret.yaml`, `db.yaml`, `backend.yaml`, `frontend.yaml`) | przygotowanie manifestów Kubernetes (`StatefulSet`, `Deployment`, `Service`, `Secret`, `PersistentVolumeClaim`) dla Minikube |
+| [k8s/](k8s/) (`db-secret.yaml`, `db.yaml`, `redis.yaml`, `backend.yaml`, `frontend.yaml`) | przygotowanie manifestów Kubernetes (`StatefulSet`, `Deployment`, `Service`, `Secret`, `PersistentVolumeClaim`) dla Minikube, w tym `Deployment` i `Service` Redisa |
 | [db/init.sql](db/init.sql) | schemat bazy (w tym tabela `historia_wizyt`) i dane startowe |
 | [backend/main.py](backend/main.py) | przejście z Redisa na PostgreSQL, tabela lekarzy i `JOIN`, walidacja danych, `POST` po zmianie bazy, endpoint `PATCH` i historia zmian |
 | [frontend/app.py](frontend/app.py) | układ tabeli (`st.columns`), funkcja wyświetlająca błędy z backendu, okienko edycji wizyty, komunikaty po odświeżeniu strony |
 | [frontend/pages/wizyta.py](frontend/pages/wizyta.py) | wyszukiwanie wizyt po frazie |
-| [backend/tests/](backend/tests/), [backend/pytest.ini](backend/pytest.ini) | konfiguracja bazy testowej i testy endpointów |
+| [backend/tests/](backend/tests/), [backend/pytest.ini](backend/pytest.ini) | konfiguracja bazy testowej, testy endpointów i testy cache Redis |
 | [frontend/pages/historia.py](frontend/pages/historia.py) | ekran historii zmian |
 | README | ten plik został wygenerowany przez AI |
